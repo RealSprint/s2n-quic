@@ -191,18 +191,16 @@ pub struct RateSample {
 }
 
 impl RateSample {
-    /// Updates the rate sample with the most recent acknowledged packet
-    fn on_ack(&mut self, packet_info: PacketInfo) {
-        debug_assert!(
-            packet_info.delivered_bytes >= self.prior_delivered_bytes,
-            "on_ack should only be called with the newest acknowledged packet"
-        );
-
-        self.is_app_limited = packet_info.is_app_limited;
-        self.prior_delivered_bytes = packet_info.delivered_bytes;
-        self.prior_lost_bytes = packet_info.lost_bytes;
-        self.prior_ecn_ce_count = packet_info.ecn_ce_count;
-        self.bytes_in_flight = packet_info.bytes_in_flight;
+    /// Starts a rate sample from the most recently sent packet of an acknowledgement
+    fn new(packet_info: PacketInfo) -> Self {
+        Self {
+            is_app_limited: packet_info.is_app_limited,
+            prior_delivered_bytes: packet_info.delivered_bytes,
+            prior_lost_bytes: packet_info.lost_bytes,
+            prior_ecn_ce_count: packet_info.ecn_ce_count,
+            bytes_in_flight: packet_info.bytes_in_flight,
+            ..Default::default()
+        }
     }
 
     /// Gets the delivery rate of this rate sample
@@ -357,33 +355,30 @@ impl Estimator {
         //# UpdateRateSample() is invoked multiple times when a stretched ACK acknowledges
         //# multiple data packets. In this case we use the information from the most recently
         //# sent packet, i.e., the packet with the highest "P.delivered" value.
-        if self.rate_sample.prior_delivered_bytes == 0
-            || newest_acked_packet_info.delivered_bytes > self.rate_sample.prior_delivered_bytes
-        {
-            // Update info using the newest packet
-            self.rate_sample.on_ack(newest_acked_packet_info);
-            self.first_sent_time = Some(newest_acked_time_sent);
+        // The caller passes that packet. Each ACK starts a new sample from it, as Linux does,
+        // so packets sharing a snapshot never stretch an earlier ACK's interval.
+        self.rate_sample = RateSample::new(newest_acked_packet_info);
+        self.first_sent_time = Some(newest_acked_time_sent);
 
-            debug_assert!(
-                newest_acked_time_sent >= newest_acked_packet_info.first_sent_time,
-                "newest_acked_time_sent={newest_acked_time_sent}, first_sent_time={}",
-                newest_acked_packet_info.first_sent_time
-            );
-            let send_elapsed = newest_acked_time_sent - newest_acked_packet_info.first_sent_time;
-            debug_assert!(
-                now >= newest_acked_packet_info.delivered_time,
-                "now={now}, delivered_time={}",
-                newest_acked_packet_info.delivered_time
-            );
-            let ack_elapsed = now - newest_acked_packet_info.delivered_time;
+        debug_assert!(
+            newest_acked_time_sent >= newest_acked_packet_info.first_sent_time,
+            "newest_acked_time_sent={newest_acked_time_sent}, first_sent_time={}",
+            newest_acked_packet_info.first_sent_time
+        );
+        let send_elapsed = newest_acked_time_sent - newest_acked_packet_info.first_sent_time;
+        debug_assert!(
+            now >= newest_acked_packet_info.delivered_time,
+            "now={now}, delivered_time={}",
+            newest_acked_packet_info.delivered_time
+        );
+        let ack_elapsed = now - newest_acked_packet_info.delivered_time;
 
-            //= https://tools.ietf.org/id/draft-cheng-iccrg-delivery-rate-estimation-02#2.2.4
-            //# Since it is physically impossible to have data delivered faster than it is sent
-            //# in a sustained fashion, when the estimator notices that the ack_rate for a flight
-            //# is faster than the send rate for the flight, it filters out the implausible ack_rate
-            //# by capping the delivery rate sample to be no higher than the send rate.
-            self.rate_sample.interval = max(send_elapsed, ack_elapsed);
-        }
+        //= https://tools.ietf.org/id/draft-cheng-iccrg-delivery-rate-estimation-02#2.2.4
+        //# Since it is physically impossible to have data delivered faster than it is sent
+        //# in a sustained fashion, when the estimator notices that the ack_rate for a flight
+        //# is faster than the send rate for the flight, it filters out the implausible ack_rate
+        //# by capping the delivery rate sample to be no higher than the send rate.
+        self.rate_sample.interval = max(send_elapsed, ack_elapsed);
 
         self.rate_sample.delivered_bytes =
             self.delivered_bytes - self.rate_sample.prior_delivered_bytes;

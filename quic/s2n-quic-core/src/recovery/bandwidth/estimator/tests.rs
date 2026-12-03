@@ -344,7 +344,7 @@ fn on_packet_ack_rate_sample() {
     assert_eq!(0, bw_estimator.rate_sample.lost_bytes);
     assert_eq!(0, bw_estimator.rate_sample.ecn_ce_count);
 
-    // Ack an older packet
+    // A later ACK newly acknowledges only an older packet
     let now = now + Duration::from_secs(1);
     let delivered_bytes = bw_estimator.delivered_bytes;
     bw_estimator.on_ack(1500, t1, packet_2, now, &mut publisher);
@@ -352,35 +352,81 @@ fn on_packet_ack_rate_sample() {
     assert_eq!(bw_estimator.delivered_bytes, delivered_bytes + 1500);
     assert_eq!(bw_estimator.delivered_time, Some(now));
 
+    // The ACK starts a new sample from packet 2, the most recently sent packet it acknowledges
+    assert_eq!(
+        packet_2.delivered_bytes,
+        bw_estimator.rate_sample.prior_delivered_bytes
+    );
+    assert_eq!(
+        packet_2.lost_bytes,
+        bw_estimator.rate_sample.prior_lost_bytes
+    );
+    assert_eq!(
+        packet_2.is_app_limited,
+        bw_estimator.rate_sample.is_app_limited
+    );
+    assert_eq!(
+        packet_2.bytes_in_flight,
+        bw_estimator.rate_sample.bytes_in_flight
+    );
+    assert_eq!(Some(t1), bw_estimator.first_sent_time);
+    assert_eq!(now - t0, bw_estimator.rate_sample.interval);
+
+    // Counts since packet 2 was sent: 200000 + 3 * 1500 - 100000 delivered,
+    // 150 - 100 lost and 15 - 5 ECN CE
+    assert_eq!(104500, bw_estimator.rate_sample.delivered_bytes);
+    assert_eq!(50, bw_estimator.rate_sample.lost_bytes);
+    assert_eq!(10, bw_estimator.rate_sample.ecn_ce_count);
+}
+
+#[test]
+fn delivery_rate_samples_after_idle_stay_below_the_path_rate() {
+    let mut publisher = event::testing::Publisher::no_snapshot();
+    let mut publisher = PathPublisher::new(&mut publisher, path::Id::test_id());
+    let path_bytes_per_second = 375_000u64;
+    let packet_bytes = 1_200usize;
+    let rtt = Duration::from_millis(40);
+    let mut bw_estimator = Estimator::default();
+
+    let t0 = NoopClock.get_time() + Duration::from_secs(60);
+    let warm_up = bw_estimator.on_packet_sent(0, packet_bytes, Some(true), t0);
+    bw_estimator.on_ack(packet_bytes, t0, warm_up, t0 + rtt, &mut publisher);
+
+    // 20 packets from idle share one snapshot, all sent before the first ACK
+    let burst_start = t0 + Duration::from_secs(1);
+    let packets: Vec<_> = (0..20u32)
+        .map(|i| {
+            let sent = burst_start + Duration::from_micros(50) * i;
+            let prior_bytes_in_flight = i * packet_bytes as u32;
+            let info =
+                bw_estimator.on_packet_sent(prior_bytes_in_flight, packet_bytes, Some(true), sent);
+            (sent, info)
+        })
+        .collect();
+
     //= https://tools.ietf.org/id/draft-cheng-iccrg-delivery-rate-estimation-02#3.3
     //= type=test
     //# UpdateRateSample() is invoked multiple times when a stretched ACK acknowledges
     //# multiple data packets. In this case we use the information from the most recently
     //# sent packet, i.e., the packet with the highest "P.delivered" value.
 
-    // Rate sample is not updated since this packet is older than the current sample
-    assert_eq!(
-        packet_3.delivered_bytes,
-        bw_estimator.rate_sample.prior_delivered_bytes
-    );
-    assert_eq!(
-        packet_3.lost_bytes,
-        bw_estimator.rate_sample.prior_lost_bytes
-    );
-    assert_eq!(
-        packet_3.is_app_limited,
-        bw_estimator.rate_sample.is_app_limited
-    );
-    assert_eq!(
-        packet_3.bytes_in_flight,
-        bw_estimator.rate_sample.bytes_in_flight
-    );
-    assert_eq!(Some(t2), bw_estimator.first_sent_time);
+    // The path delivers and acknowledges two packets at a time
+    for k in 1..=10u32 {
+        let (sent, info) = packets[(2 * k - 1) as usize];
+        let now = burst_start + rtt + Duration::from_micros(3_200) * (2 * k);
+        bw_estimator.on_ack(2 * packet_bytes, sent, info, now, &mut publisher);
 
-    // Delivered bytes is increased to include packet 2, as it is within the sampling interval
-    assert_eq!(4500, bw_estimator.rate_sample.delivered_bytes);
-    assert_eq!(0, bw_estimator.rate_sample.lost_bytes);
-    assert_eq!(0, bw_estimator.rate_sample.ecn_ce_count);
+        let rate_sample = bw_estimator.rate_sample();
+        assert!(
+            rate_sample.interval >= now - sent,
+            "ACK {k}: interval below the packet's RTT"
+        );
+        let rate = rate_sample.delivery_rate().as_bytes_per_second();
+        assert!(
+            rate <= path_bytes_per_second,
+            "ACK {k}: {rate} B/s above the {path_bytes_per_second} B/s path"
+        );
+    }
 }
 
 //= https://tools.ietf.org/id/draft-cheng-iccrg-delivery-rate-estimation-02#2.2.4
