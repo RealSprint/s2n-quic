@@ -355,8 +355,8 @@ impl Estimator {
         //# UpdateRateSample() is invoked multiple times when a stretched ACK acknowledges
         //# multiple data packets. In this case we use the information from the most recently
         //# sent packet, i.e., the packet with the highest "P.delivered" value.
-        // The caller passes that packet. Each ACK starts a new sample from it, as Linux does,
-        // so packets sharing a snapshot never stretch an earlier ACK's interval.
+        // The caller passes that packet. Each call starts a new sample from it, as Linux does
+        // per ACK, so packets sharing a snapshot never stretch an earlier call's interval.
         self.rate_sample = RateSample::new(newest_acked_packet_info);
         self.first_sent_time = Some(newest_acked_time_sent);
 
